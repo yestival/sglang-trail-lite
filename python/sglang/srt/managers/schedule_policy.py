@@ -89,6 +89,7 @@ class CacheAgnosticPolicy(Enum):
 
     FCFS = "fcfs"  # first come first serve
     LOF = "lof"  # longest output first
+    TRAIL_LITE = "trail-lite"  # shortest predicted remaining output first
     RANDOM = "random"
     ROUTING_KEY = "routing-key"  # prioritize by routing key frequency in running batch
 
@@ -145,6 +146,12 @@ class SchedulePolicy:
                 pass
             elif policy == CacheAgnosticPolicy.LOF:
                 SchedulePolicy._sort_by_longest_output(
+                    waiting_queue,
+                    self.enable_priority_scheduling,
+                    self.priority_sign,
+                )
+            elif policy == CacheAgnosticPolicy.TRAIL_LITE:
+                SchedulePolicy._sort_by_predicted_remaining_output(
                     waiting_queue,
                     self.enable_priority_scheduling,
                     self.priority_sign,
@@ -293,6 +300,35 @@ class SchedulePolicy:
             )
         else:
             waiting_queue.sort(key=lambda x: -x.sampling_params.max_new_tokens)
+
+    @staticmethod
+    def _sort_by_predicted_remaining_output(
+        waiting_queue: List[Req],
+        enable_priority_scheduling: bool,
+        priority_sign: int,
+    ) -> None:
+        """Sorts the waiting queue by predicted remaining output tokens, smallest first."""
+
+        def remaining_estimate(req: Req) -> int:
+            if req.predicted_remaining_steps is not None:
+                return int(req.predicted_remaining_steps)
+            return max(0, req.sampling_params.max_new_tokens - len(req.output_ids))
+
+        if enable_priority_scheduling:
+            waiting_queue.sort(
+                key=lambda x: (
+                    x.priority * priority_sign,
+                    remaining_estimate(x),
+                    getattr(x.time_stats, "wait_queue_entry_time", 0),
+                )
+            )
+        else:
+            waiting_queue.sort(
+                key=lambda x: (
+                    remaining_estimate(x),
+                    getattr(x.time_stats, "wait_queue_entry_time", 0),
+                )
+            )
 
     @staticmethod
     def _sort_randomly(waiting_queue: List[Req]) -> None:
@@ -877,11 +913,35 @@ class PrefillAdder:
             + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
             - self.rem_total_tokens
         )
+
+        def trail_preemption_allowed(running_req: Req) -> bool:
+            if server_args.schedule_policy != "trail-lite":
+                return True
+
+            candidate_pred = getattr(req, "predicted_remaining_steps", None)
+            running_pred = getattr(running_req, "predicted_remaining_steps", None)
+            running_init = getattr(running_req, "initial_predicted_remaining_steps", None)
+
+            if candidate_pred is None or running_pred is None or running_init is None:
+                return False
+            if running_init <= 0:
+                return False
+
+            generated = len(running_req.output_ids)
+            early_phase_limit = max(1, running_init // 2)
+            in_early_phase = generated < early_phase_limit
+            candidate_is_shorter = int(candidate_pred) < int(running_pred)
+
+            return in_early_phase and candidate_is_shorter
+
         for running_req in sorted_valid_running_reqs:
             # Priority difference needs to meet the threshold to be preemptible.
             priority_diff = (req.priority - running_req.priority) * (-priority_sign)
 
             if priority_diff > self.priority_scheduling_preemption_threshold:
+                if not trail_preemption_allowed(running_req):
+                    continue
+
                 preemptible_reqs.append(running_req)
                 min_tokens_to_remove -= self._get_running_request_total_token_offset(
                     running_req

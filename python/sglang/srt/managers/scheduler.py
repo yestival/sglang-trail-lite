@@ -177,6 +177,7 @@ from sglang.srt.managers.scheduler_update_weights_mixin import (
     SchedulerUpdateWeightsMixin,
 )
 from sglang.srt.managers.session_controller import SessionController
+from sglang.srt.managers.trail_predictor import TrailPredictor
 from sglang.srt.managers.utils import GenerationBatchResult, validate_input_length
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import release_kv_cache
@@ -398,6 +399,7 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
+        self.trail_predictor = TrailPredictor()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -865,6 +867,20 @@ class Scheduler(
                     "Dynamic chunking will be disabled."
                 )
                 self.enable_dynamic_chunking = False
+
+    def _apply_trail_predictions(self, waiting_queue: List[Req]) -> None:
+        if self.schedule_policy != "trail-lite":
+            return
+
+        for req in waiting_queue:
+            self.trail_predictor.annotate_req(req)
+
+        if self.running_batch is None:
+            return
+
+        for req in self.running_batch.reqs:
+            if not req.finished():
+                self.trail_predictor.annotate_req(req)
 
     def init_schedule_policy(self):
         # Init schedule policy and new token estimation
@@ -2312,6 +2328,7 @@ class Scheduler(
             return None
 
         # Get priority queue
+        self._apply_trail_predictions(self.waiting_queue)
         self.policy.calc_priority(self.waiting_queue, self.running_batch)
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:

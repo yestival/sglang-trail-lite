@@ -620,6 +620,8 @@ class Req(ReqDllmMixin):
         self.eos_token_ids = eos_token_ids
         self.vocab_size = vocab_size
         self.priority = priority
+        self.predicted_remaining_steps: Optional[int] = None
+        self.initial_predicted_remaining_steps: Optional[int] = None
 
         # For incremental decoding
         # ----- | --------- read_ids -------|
